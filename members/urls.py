@@ -26,6 +26,8 @@ from .views import (
     PackageTypesView,
     FaceEnrollmentListView,
     ToggleFaceEnrollmentView,
+    AdmsScannerStatusProxyView,
+    AdmsEventReceiveView,
 )
 
 urlpatterns = [
@@ -75,5 +77,12 @@ urlpatterns = [
     # FACE ENROLLMENT (SCANNER)
     path("enrollment-list/", FaceEnrollmentListView.as_view(), name="face-enrollment-list"),
     path("<int:pk>/toggle-enroll/", ToggleFaceEnrollmentView.as_view(), name="toggle-face-enroll"),
+
+    # ADMS SCANNER STATUS
+    path("adms/scanner/status/", AdmsScannerStatusProxyView.as_view(), name="adms-scanner-status"),
+    path("scanner/adms-status/", AdmsScannerStatusProxyView.as_view(), name="adms-scanner-status"),
+
+    # ADMS EVENT RECEIVE
+    path("adms-event/", AdmsEventReceiveView.as_view(), name="adms-event-receive"),
 
 ]

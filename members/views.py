@@ -13,7 +13,7 @@ from rest_framework.filters import OrderingFilter
 from rest_framework.views import APIView
 from .serializers import CheckInSerializer
 from django.utils import timezone
-from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_date, parse_datetime
 from .models import CheckIn
 from calendar import monthrange
 from .serializers import RecentCheckInSerializer
@@ -22,6 +22,7 @@ from .filters import MemberProfileFilter
 from rest_framework.pagination import PageNumberPagination
 from .serializers import MemberImageAttachSerializer, enroll_on_zk_device
 from django.contrib.auth import get_user_model
+from django.conf import settings
 
 User = get_user_model()
 
@@ -200,10 +201,11 @@ class BarcodeCheckInView(APIView):
             member.user.save(update_fields=["is_active"])
 
         if not member.user.is_active:
+            expired_at = member.end_date.strftime("%Y-%m-%d %H:%M:%S")
             return Response({
                 "valid": False,
                 "member": member.user.first_name,
-                "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}."
+                "message": "Membership expired on " + expired_at + ".",
             }, status=403)
 
         # Prevent duplicate daily check-in
@@ -265,7 +267,7 @@ class FaceCheckInView(APIView):
             return Response({
                 "valid": False,
                 "member": member.user.first_name,
-                "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}."
+                "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}.",
             }, status=403)
 
         # Prevent duplicate daily check-in
@@ -334,6 +336,35 @@ class ScannerStatusProxyView(APIView):
                 "error": f"SenseFace 2A server offline or unreachable: {str(e)}",
                 "logs": [],
                 "events": []
+            }, status=200)
+
+
+class AdmsScannerStatusProxyView(APIView):
+    """Proxy the standalone ADMS receiver's JSON status on port 8081."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        import urllib.request
+        import json
+
+        try:
+            receiver_url = getattr(settings, "ADMS_RECEIVER_URL", "http://localhost:8081")
+            req = urllib.request.Request(
+                f"{receiver_url.rstrip('/')}/api/status",
+                headers={"Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return Response(data, status=200)
+        except Exception as exc:
+            return Response({
+                "ping_ok": False,
+                "source": "adms_receiver",
+                "device_ip": "127.0.0.1",
+                "error": f"ADMS receiver offline or unreachable: {str(exc)}",
+                "logs": [],
+                "events": [],
             }, status=200)
 
 
@@ -456,11 +487,15 @@ class ReceptionistUpcomingExpirationsView(generics.GenericAPIView):
             members_data.append({
                 "id": member.id,
                 "name": f"{member.user.first_name} {member.user.last_name}",
+                "first_name": member.user.first_name,
+                "last_name": member.user.last_name,
+                "phone_number": str(member.user.phone_number),
+                "phone": str(member.user.phone_number),
+                "image_url": member.image_url,
                 "end_date": member.end_date,
                 "days_left": days_left,
-                # FIX: member.user.phone_number is a PhoneNumber object which
-                # is not JSON serializable — cast to str explicitly.
-                "phone": str(member.user.phone_number),
+                "left_days": days_left,
+                "barcode": member.barcode,
             })
 
         return Response({
@@ -1034,3 +1069,73 @@ class ToggleFaceEnrollmentView(APIView):
             "face_enrolled_at": profile.face_enrolled_at,
             "message": f"Member marked as {'enrolled' if profile.is_face_enrolled else 'pending enrollment'}"
         }, status=status.HTTP_200_OK)
+
+
+class AdmsEventReceiveView(APIView):
+    """Receive durable ID/timestamp events from the standalone ADMS receiver."""
+
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        user_id = str(request.data.get("user_id", "")).strip()
+        timestamp_text = str(request.data.get("timestamp", "")).strip()
+
+        if not user_id or not timestamp_text:
+            return Response({
+                "valid": False,
+                "message": "user_id and timestamp are required.",
+            }, status=400)
+
+        member = find_member_for_checkin(user_id)
+        if not member:
+            return Response({
+                "valid": False,
+                "message": f"No member found for Machine User ID {user_id}.",
+            }, status=404)
+
+        now = timezone.now()
+        if member.end_date < now and member.user.is_active:
+            member.user.is_active = False
+            member.user.save(update_fields=["is_active"])
+
+        if not member.user.is_active:
+            return Response({
+                "valid": False,
+                "member": member.user.first_name,
+                "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}.",
+            }, status=403)
+
+        try:
+            event_timestamp = parse_datetime(timestamp_text)
+            if event_timestamp is None:
+                event_timestamp = timezone.make_aware(datetime.strptime(timestamp_text, "%Y-%m-%d %H:%M:%S"))
+            elif timezone.is_naive(event_timestamp):
+                event_timestamp = timezone.make_aware(event_timestamp)
+        except (TypeError, ValueError):
+            return Response({
+                "valid": False,
+                "message": "Invalid timestamp format.",
+            }, status=400)
+
+        existing_checkin = CheckIn.objects.filter(
+            member=member,
+            timestamp__gte=timezone.make_aware(datetime.combine(event_timestamp.date(), datetime.min.time())),
+            timestamp__lte=timezone.make_aware(datetime.combine(event_timestamp.date(), datetime.max.time())),
+        ).order_by("-timestamp").first()
+
+        if existing_checkin:
+            return Response({
+                "valid": True,
+                "duplicate": True,
+                "member": member.user.first_name,
+                "checkin": CheckInSerializer(existing_checkin).data,
+            }, status=200)
+
+        checkin = CheckIn.objects.create(member=member, timestamp=event_timestamp)
+
+        return Response({
+            "valid": True,
+            "duplicate": False,
+            "member": member.user.first_name,
+            "checkin": CheckInSerializer(checkin).data,
+        }, status=201)
