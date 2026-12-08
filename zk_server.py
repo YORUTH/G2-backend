@@ -9,14 +9,138 @@ import os
 import json
 import time
 import subprocess
+import threading
 import urllib.parse
+import urllib.request
+import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from datetime import datetime
 
-PORT = 8088
-DEVICE_IP = "192.168.1.201"
-PC_IP = "192.168.1.200"
+# Setup safe stdout/stderr logging when running headless via pythonw
+try:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+if sys.executable.lower().endswith("pythonw.exe") or sys.stdout is None:
+    try:
+        _log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zk_server.log")
+        _log_fh = open(_log_path, "a", encoding="utf-8", buffering=1)
+        sys.stdout = _log_fh
+        sys.stderr = _log_fh
+    except Exception:
+        pass
+
+PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zk_server.pid")
+
+def write_pid():
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
+
+def remove_pid():
+    try:
+        if os.path.exists(PID_FILE):
+            os.remove(PID_FILE)
+    except Exception:
+        pass
+
+PORT = int(os.environ.get("ZK_PORT", 8088))
+DEVICE_IP = os.environ.get("ZK_DEVICE_IP", "192.168.1.201")
+PC_IP = os.environ.get("ZK_PC_IP", "192.168.1.200")
+
+# Cloud API for pushing check-ins and device status to the deployed web app
+_configured_cloud = os.environ.get("ZK_CLOUD_API_URL", "").rstrip("/")
+CLOUD_API_URL = (
+    _configured_cloud
+    if _configured_cloud.startswith("http://localhost")
+    or _configured_cloud.startswith("http://127.0.0.1")
+    else "https://apijitugym.yonas.cloud"
+)
+DEVICE_API_KEY = os.environ.get("ZK_DEVICE_API_KEY", "g2gym_zk_secret_2026")
+
+# ── Auto check-in push ──────────────────────────────────────────────
+_checkin_debounce = {}  # pin -> last push timestamp
+
+def push_checkin_to_cloud(pin):
+    """POST face check-in to the deployed API in a background thread.
+    Debounces: won't re-push the same PIN within 30 seconds."""
+    if not pin or str(pin) in ("SYSTEM", "UNKNOWN", "Realtime Event", "0"):
+        return
+    now = time.time()
+    last = _checkin_debounce.get(pin, 0)
+    if now - last < 30:
+        return
+    _checkin_debounce[pin] = now
+
+    def _do_push():
+        url = f"{CLOUD_API_URL}/api/members/checkin/face/{pin}/"
+        try:
+            req = urllib.request.Request(
+                url,
+                data=b'{}',
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Device-Key": DEVICE_API_KEY,
+                },
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                result = json.loads(resp.read().decode())
+                name = result.get("member", pin)
+                if result.get("duplicate"):
+                    print(f"[CLOUD CHECKIN] {name} (PIN {pin}) - already checked in today")
+                else:
+                    print(f"[CLOUD CHECKIN] [OK] {name} (PIN {pin}) - checked in successfully!")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")[:200]
+            print(f"[CLOUD CHECKIN] [FAIL] PIN {pin} - HTTP {e.code}: {body}")
+        except Exception as e:
+            print(f"[CLOUD CHECKIN] [ERR] PIN {pin} - {e}")
+        finally:
+            # Immediately trigger heartbeat sync after scan so cloud gets updated logs
+            try:
+                sync_heartbeat_to_cloud()
+            except Exception:
+                pass
+
+    threading.Thread(target=_do_push, daemon=True).start()
+
+def sync_heartbeat_to_cloud():
+    """Push live scanner status to cloud backend so deployed web app sees online status & events."""
+    if not CLOUD_API_URL:
+        return
+    url = f"{CLOUD_API_URL}/api/members/scanner/status/"
+    try:
+        check_ping()
+        payload = json.dumps({
+            "ping_ok": server_state.get("ping_ok", False),
+            "ping_latency_ms": server_state.get("ping_latency_ms"),
+            "device_ip": DEVICE_IP,
+            "pc_ip": PC_IP,
+            "devices": server_state.get("devices", {}),
+            "logs": server_state.get("logs", [])[:25],
+            "events": server_state.get("events", [])[:15],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Device-Key": DEVICE_API_KEY,
+            },
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            pass
+    except Exception:
+        pass
 
 # Global state
 server_state = {
@@ -34,6 +158,7 @@ server_state = {
     "pin_names": {}, # pin -> member full name
     "enrolled_pins": [], # list of pins with confirmed face enrollment
     "cmd_counter": 1,
+    "log_counter": 0,
     "scan_enabled": True
 }
 
@@ -84,23 +209,50 @@ def record_machine_event(event_type, pin, name=None):
         server_state["events"] = recent_events[:100]
 
     print(f"[MACHINE NOTIFICATION] *** {event_type.upper()}: {msg} ***")
+    threading.Thread(target=sync_heartbeat_to_cloud, daemon=True).start()
 
-def check_ping():
+_last_ping_time = 0.0
+_ping_cache_interval = 10.0  # seconds
+
+def check_ping(force=False):
+    global _last_ping_time
+    now = time.time()
+    if not force and (now - _last_ping_time) < _ping_cache_interval:
+        return server_state.get("ping_ok", False)
+    _last_ping_time = now
+
     try:
-        res = subprocess.run(
-            ["ping", "-c", "1", "-W", "1", DEVICE_IP],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
+        kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "timeout": 2.0,
+        }
+        if sys.platform == "win32":
+            cmd = ["ping", "-n", "1", "-w", "1000", DEVICE_IP]
+            # CRITICAL: Prevent any console/terminal window from popping up on Windows
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 0  # SW_HIDE
+            kwargs["startupinfo"] = startupinfo
+        else:
+            cmd = ["ping", "-c", "1", "-W", "1", DEVICE_IP]
+
+        res = subprocess.run(cmd, **kwargs)
         server_state["last_ping_check"] = datetime.now().strftime("%H:%M:%S")
-        if res.returncode == 0:
+        stdout = res.stdout or ""
+        is_windows_error = "Destination host unreachable" in stdout or "Request timed out" in stdout
+        if res.returncode == 0 and not is_windows_error and ("time=" in stdout or "time<" in stdout or "bytes=" in stdout):
             server_state["ping_ok"] = True
-            for line in res.stdout.splitlines():
-                if "time=" in line:
+            for line in stdout.splitlines():
+                if "time=" in line or "time<" in line:
                     try:
-                        ms = line.split("time=")[1].split()[0]
-                        server_state["ping_latency_ms"] = float(ms)
+                        if "time<" in line:
+                            server_state["ping_latency_ms"] = 0.5
+                        else:
+                            ms = line.split("time=")[1].split()[0].replace("ms", "")
+                            server_state["ping_latency_ms"] = float(ms)
                     except:
                         server_state["ping_latency_ms"] = 0.5
                     break
@@ -155,6 +307,14 @@ class ZKHandler(BaseHTTPRequestHandler):
         if len(args) > 0 and "/api/status" in str(args[0]):
             return
         print(f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]} - {args[1]}")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Device-Key, Accept")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.end_headers()
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -606,6 +766,7 @@ class ZKHandler(BaseHTTPRequestHandler):
             "PhotoStamp=0",
             "ErrorDelay=30",
             "Delay=2",
+            f"DateTime={datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             "TransTimes=00:00 23:59",
             "TransInterval=1",
             "TransFlag=111111111111",
@@ -709,15 +870,19 @@ class ZKHandler(BaseHTTPRequestHandler):
 
             # 5. Process face scan attendance events (ATTLOG / rtlog)
             if table in ("ATTLOG", "rtlog") or "time" in kv or "pin" in kv:
+                event_code = "0"
+                verify_type = "15"
                 if kv:
                     punch_time = kv.get("time", now_str)
                     pin = kv.get("pin", "1")
                     event_code = kv.get("event", "0")
+                    verify_type = kv.get("verifytype", "15")
                     event_map = {
                         "0": "Face (Visible Light)",
                         "3": "Face (Visible Light Verified)",
                         "27": "Visible Light Face",
                         "200": "Door Open",
+                        "206": "Face Detected / Realtime",
                         "255": "Unknown Face"
                     }
                     v_name = event_map.get(event_code, f"Biometric Face (Code {event_code})")
@@ -740,8 +905,9 @@ class ZKHandler(BaseHTTPRequestHandler):
 
                 photo_url = None
 
+                server_state["log_counter"] = server_state.get("log_counter", 0) + 1
                 log_entry = {
-                    "id": len(server_state["logs"]) + 1,
+                    "id": server_state["log_counter"],
                     "sn": sn,
                     "pin": pin,
                     "time": punch_time,
@@ -753,9 +919,16 @@ class ZKHandler(BaseHTTPRequestHandler):
                 server_state["logs"].insert(0, log_entry)
                 print(f"[ADMS FACE SCAN] *** USER {pin} SCANNED FACE AT {punch_time} ({v_name}) ***")
 
+                # Auto-push check-in to the deployed cloud API (only valid enrolled member PINs > 0)
+                if pin and pin not in ("SYSTEM", "UNKNOWN", "Realtime Event", "0") and pin.isdigit() and int(pin) > 0:
+                    push_checkin_to_cloud(pin)
+
+                # Push heartbeat to cloud immediately so web app status cache updates in real-time
+                threading.Thread(target=sync_heartbeat_to_cloud, daemon=True).start()
+
                 # If this is a verified face recognition punch and face was not verified yet
-                if (event_code in ("0", "3", "27") or verify_type in ("15", "20", "25")):
-                    if pin and pin not in ("SYSTEM", "UNKNOWN", "Realtime Event") and pin not in server_state.setdefault("face_verified_pins", []):
+                if (event_code in ("0", "3", "27") or str(verify_type) in ("15", "20", "25")):
+                    if pin and pin not in ("SYSTEM", "UNKNOWN", "Realtime Event", "0") and pin not in server_state.setdefault("face_verified_pins", []):
                         server_state["face_verified_pins"].append(pin)
                         record_machine_event("member_enrolled", pin)
             else:
@@ -767,8 +940,9 @@ class ZKHandler(BaseHTTPRequestHandler):
                             record_machine_event("member_enrolled", p)
                             break
 
+                server_state["log_counter"] = server_state.get("log_counter", 0) + 1
                 log_entry = {
-                    "id": len(server_state["logs"]) + 1,
+                    "id": server_state["log_counter"],
                     "sn": sn,
                     "pin": "SYSTEM",
                     "time": now_str,
@@ -845,8 +1019,9 @@ class ZKHandler(BaseHTTPRequestHandler):
         """Newer push log payload"""
         sn = query.get("SN", ["UNKNOWN"])[0]
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        server_state["log_counter"] = server_state.get("log_counter", 0) + 1
         log_entry = {
-            "id": len(server_state["logs"]) + 1,
+            "id": server_state["log_counter"],
             "sn": sn,
             "pin": "Realtime Event",
             "time": now_str,
@@ -1664,13 +1839,40 @@ class ZKHandler(BaseHTTPRequestHandler):
         self.wfile.write(html.encode("utf-8"))
 
 def run():
+    write_pid()
+    import atexit
+    atexit.register(remove_pid)
+
     server_address = ("0.0.0.0", PORT)
-    httpd = ThreadedHTTPServer(server_address, ZKHandler)
+    try:
+        httpd = ThreadedHTTPServer(server_address, ZKHandler)
+    except OSError as e:
+        # 10048: Address in use, 10013: Port already bound / permission denied on Windows
+        winerror = getattr(e, "winerror", None)
+        err_msg = str(e).lower()
+        if winerror in (10048, 10013) or "address already in use" in err_msg or "access permissions" in err_msg:
+            print(f"[ALREADY RUNNING] zk_server is already running on port {PORT} (WinError {winerror}). Exiting gracefully.")
+            sys.exit(0)
+        raise
     print(f"===========================================================")
     print(f"  ZKTeco SenseFace 2A ADMS Controller & Face Monitor")
     print(f"  Active on http://{PC_IP}:{PORT} and http://localhost:{PORT}")
     print(f"  SenseFace 2A Terminal IP: {DEVICE_IP}")
+    print(f"  Cloud Bridge URL: {CLOUD_API_URL}")
     print(f"===========================================================")
+
+    # Background heartbeat thread to keep deployed cloud web app in sync
+    def _background_heartbeat_loop():
+        time.sleep(2)
+        while True:
+            try:
+                sync_heartbeat_to_cloud()
+            except Exception:
+                pass
+            time.sleep(8)
+
+    threading.Thread(target=_background_heartbeat_loop, daemon=True).start()
+
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
