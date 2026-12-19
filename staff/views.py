@@ -3,19 +3,17 @@ from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from rest_framework.views import APIView
 from accounts.permissions import IsManager,IsTrainer
-from accounts.models import User
+from accounts.models import StaffAttendance, User
 from .serializers import StaffSerializer
 from rest_framework import status
-from .models import TrainerDietplan, StaffAttendance
+from .models import TrainerDietplan
 from .serializers import TrainerDietplanSerializer
 from django_filters.rest_framework import DjangoFilterBackend
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 from rest_framework.pagination import PageNumberPagination
-from rest_framework.permissions import AllowAny, BasePermission
+from rest_framework.permissions import AllowAny
 from datetime import timedelta, datetime, time
-import secrets
-from django.conf import settings
 
 class TrainerDietplanView(generics.CreateAPIView):
     queryset = TrainerDietplan.objects.all()
@@ -63,14 +61,6 @@ class StaffAttendancePagination(PageNumberPagination):
     page_size = 20
     page_size_query_param = "page_size"
     max_page_size = 100
-
-
-class StaffAttendanceDevicePermission(BasePermission):
-    def has_permission(self, request, view):
-        expected_key = getattr(settings, "ZK_DEVICE_API_KEY", "")
-        authorization = request.headers.get("Authorization", "")
-        supplied_key = authorization.removeprefix("Bearer ").strip()
-        return bool(expected_key and secrets.compare_digest(supplied_key, expected_key))
 
 
 class StaffAttendanceView(generics.ListAPIView):
@@ -126,7 +116,7 @@ class StaffAttendanceView(generics.ListAPIView):
 
     def get_permissions(self):
         if self.request.method == "POST":
-            return [StaffAttendanceDevicePermission()]
+            return [AllowAny()]
         return [IsManager()]
 
     def post(self, request, *args, **kwargs):

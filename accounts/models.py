@@ -1,5 +1,8 @@
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin, BaseUserManager
 from django.db import models
+from django.conf import settings
+from django.utils import timezone
+from datetime import datetime, time
 from phonenumber_field.modelfields import PhoneNumberField
 class UserManager(BaseUserManager):
     def create_user(self, phone_number, password=None, **extra_fields):
@@ -44,3 +47,35 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return f"{self.first_name} {self.last_name} ({self.phone_number})"
+
+
+class StaffAttendance(models.Model):
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="staff_attendance",
+    )
+    timestamp = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "staff_staffattendance"
+        ordering = ["-timestamp"]
+
+    def save(self, *args, **kwargs):
+        if not self.pk:
+            attendance_day = timezone.localtime(self.timestamp).date()
+            day_start = timezone.make_aware(datetime.combine(attendance_day, time.min))
+            day_end = timezone.make_aware(datetime.combine(attendance_day, time.max))
+            existing = StaffAttendance.objects.filter(
+                user=self.user,
+                timestamp__gte=day_start,
+                timestamp__lte=day_end,
+            ).first()
+            if existing:
+                self.pk = existing.pk
+                self.timestamp = existing.timestamp
+                return
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.user.first_name} {self.user.last_name} - {self.timestamp}"
