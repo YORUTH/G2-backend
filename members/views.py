@@ -281,6 +281,40 @@ class FaceCheckInView(APIView):
     def post(self, request, machine_user_id):
         if not self._is_authorized(request):
             return Response({"detail": "Authentication required."}, status=403)
+
+        staff_user = User.objects.filter(
+            machine_user_id=str(machine_user_id).strip(),
+            role__in=["receptionist", "trainer"],
+        ).first()
+        if staff_user:
+            from staff.models import StaffAttendance
+            from datetime import datetime as dt, time as dt_time
+
+            now = timezone.now()
+            today = timezone.localdate()
+            start = timezone.make_aware(dt.combine(today, dt_time.min))
+            end = timezone.make_aware(dt.combine(today, dt_time.max))
+            existing = StaffAttendance.objects.filter(
+                user=staff_user,
+                timestamp__gte=start,
+                timestamp__lte=end,
+            ).first()
+            if existing:
+                attendance = existing
+                duplicate = True
+            else:
+                attendance = StaffAttendance.objects.create(user=staff_user, timestamp=now)
+                duplicate = False
+
+            return Response({
+                "valid": True,
+                "duplicate": duplicate,
+                "staff": f"{staff_user.first_name} {staff_user.last_name}".strip(),
+                "role": staff_user.role,
+                "message": "Staff attendance recorded via face scanner." if not duplicate else "Staff has already recorded attendance today.",
+                "attendance_id": attendance.id,
+            }, status=200)
+
         member = find_member_for_checkin(machine_user_id)
         if not member:
             return Response({
@@ -480,16 +514,41 @@ class RecentCheckInsView(generics.ListAPIView):
 
     def get_queryset(self):
         now = timezone.now()
+        queryset = CheckIn.objects.all()
+
+        date_param = self.request.query_params.get("date")
+        month_param = self.request.query_params.get("month")
+        year_param = self.request.query_params.get("year")
         range_param = self.request.query_params.get("range", "day")
         order_param = self.request.query_params.get("order", "desc")
 
-        if range_param == "month":
-            time_threshold = now - timedelta(days=30)
+        if date_param:
+            parsed_date = parse_date(date_param)
+            if parsed_date:
+                queryset = queryset.filter(timestamp__date=parsed_date)
         else:
-            time_threshold = now - timedelta(hours=24)
+            if year_param:
+                try:
+                    queryset = queryset.filter(timestamp__year=int(year_param))
+                except (TypeError, ValueError):
+                    pass
+            if month_param:
+                try:
+                    month = int(month_param)
+                    if 1 <= month <= 12:
+                        queryset = queryset.filter(timestamp__month=month)
+                except (TypeError, ValueError):
+                    pass
+
+            if not month_param and not year_param:
+                if range_param == "month":
+                    time_threshold = now - timedelta(days=30)
+                else:
+                    time_threshold = now - timedelta(hours=24)
+                queryset = queryset.filter(timestamp__gte=time_threshold)
 
         order_by = "timestamp" if order_param == "asc" else "-timestamp"
-        return CheckIn.objects.filter(timestamp__gte=time_threshold).order_by(order_by)
+        return queryset.order_by(order_by)
 
     def list(self, request, *args, **kwargs):
         queryset = self.get_queryset()

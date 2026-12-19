@@ -32,6 +32,7 @@ class User(AbstractBaseUser, PermissionsMixin):
         ("face_enroller", "Face Enroller"),
     )
     role = models.CharField(max_length=20, choices=ROLE_CHOICES)
+    machine_user_id = models.CharField(max_length=50, null=True, blank=True, unique=True, db_index=True)
 
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
