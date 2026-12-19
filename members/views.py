@@ -1,4 +1,5 @@
 from django.conf import settings
+import secrets
 from rest_framework import generics, permissions
 from rest_framework.permissions import AllowAny
 from .models import PACKAGE_DURATION, MemberProfile
@@ -1238,7 +1239,10 @@ class ToggleFaceEnrollmentView(APIView):
 class AdmsEventReceiveView(APIView):
     """Receive durable ID/timestamp events from the standalone ADMS receiver."""
 
-    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get_permissions(self):
+        return [AdmsDevicePermission()]
 
     def post(self, request):
         user_id = str(request.data.get("user_id", "")).strip()
@@ -1303,3 +1307,14 @@ class AdmsEventReceiveView(APIView):
             "member": member.user.first_name,
             "checkin": CheckInSerializer(checkin).data,
         }, status=201)
+
+
+class AdmsDevicePermission(permissions.BasePermission):
+    """Authenticate the receiver's shared key without treating it as a JWT."""
+
+    def has_permission(self, request, view):
+        expected_key = getattr(settings, "ZK_DEVICE_API_KEY", "")
+        authorization = request.headers.get("Authorization", "")
+        supplied_key = authorization.removeprefix("Bearer ").strip()
+        supplied_key = supplied_key or request.headers.get("X-Device-Key", "").strip()
+        return bool(expected_key and secrets.compare_digest(supplied_key, expected_key))

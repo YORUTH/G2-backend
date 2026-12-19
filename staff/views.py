@@ -77,6 +77,12 @@ class StaffAttendanceView(generics.ListAPIView):
     pagination_class = StaffAttendancePagination
     http_method_names = ["get", "post"]
 
+    def initialize_request(self, request, *args, **kwargs):
+        # ADMS sends the device key as a Bearer value, not a JWT. Skip JWT
+        # authentication for device POSTs; manager GETs retain normal auth.
+        self.authentication_classes = [] if request.method == "POST" else self.authentication_classes
+        return super().initialize_request(request, *args, **kwargs)
+
     def get_queryset(self):
         queryset = StaffAttendance.objects.select_related("user").filter(
             user__role__in=["receptionist", "trainer"]
