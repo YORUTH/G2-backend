@@ -42,9 +42,7 @@ class StaffSerializer(serializers.ModelSerializer):
     def validate_machine_user_id(self, value):
         if value in (None, ""):
             return value
-        if not value.isdigit() or int(value) < 10000:
-            raise serializers.ValidationError("Worker scanner IDs must be numeric and at least 10000.")
-        return value
+        return value.strip()
 
     def create(self, validated_data):
         password = validated_data.pop("password")
@@ -52,8 +50,6 @@ class StaffSerializer(serializers.ModelSerializer):
         user = User(**validated_data)
         user.set_password(password)
         user.save()
-        if not machine_user_id:
-            machine_user_id = str(10000 + user.id)
         if machine_user_id:
             StaffScannerIdentity.objects.create(user=user, machine_user_id=machine_user_id)
         return user

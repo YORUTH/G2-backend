@@ -24,6 +24,7 @@ from rest_framework.pagination import PageNumberPagination
 from .serializers import MemberImageAttachSerializer, enroll_on_zk_device
 from django.contrib.auth import get_user_model
 from django.conf import settings
+from accounts.models import StaffAttendance, StaffScannerIdentity
 
 User = get_user_model()
 
@@ -1250,6 +1251,45 @@ class AdmsEventReceiveView(APIView):
                 "valid": False,
                 "message": "user_id and timestamp are required.",
             }, status=400)
+
+        staff_identity = StaffScannerIdentity.objects.select_related("user").filter(
+            machine_user_id=user_id,
+            user__role__in=["receptionist", "trainer"],
+            user__is_active=True,
+        ).first()
+        if staff_identity:
+            try:
+                staff_timestamp = parse_datetime(timestamp_text)
+                if staff_timestamp is None:
+                    staff_timestamp = timezone.make_aware(
+                        datetime.strptime(timestamp_text, "%Y-%m-%d %H:%M:%S")
+                    )
+                elif timezone.is_naive(staff_timestamp):
+                    staff_timestamp = timezone.make_aware(staff_timestamp)
+            except (TypeError, ValueError):
+                return Response({"valid": False, "message": "Invalid timestamp format."}, status=400)
+
+            staff_day = timezone.localtime(staff_timestamp).date()
+            day_start = timezone.make_aware(datetime.combine(staff_day, datetime.min.time()))
+            day_end = timezone.make_aware(datetime.combine(staff_day, datetime.max.time()))
+            attendance = StaffAttendance.objects.filter(
+                user=staff_identity.user,
+                timestamp__gte=day_start,
+                timestamp__lte=day_end,
+            ).first()
+            duplicate = attendance is not None
+            if not attendance:
+                attendance = StaffAttendance.objects.create(
+                    user=staff_identity.user,
+                    timestamp=staff_timestamp,
+                )
+            return Response({
+                "valid": True,
+                "duplicate": duplicate,
+                "staff": f"{staff_identity.user.first_name} {staff_identity.user.last_name}".strip(),
+                "role": staff_identity.user.role,
+                "timestamp": attendance.timestamp,
+            }, status=200 if duplicate else 201)
 
         member = find_member_for_checkin(user_id)
         if not member:
