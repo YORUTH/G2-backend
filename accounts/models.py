@@ -35,8 +35,6 @@ class User(AbstractBaseUser, PermissionsMixin):
         ("face_enroller", "Face Enroller"),
     )
     role = models.CharField(max_length=20, choices=ROLE_CHOICES)
-    machine_user_id = models.CharField(max_length=50, null=True, blank=True, unique=True, db_index=True)
-
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
 
@@ -79,3 +77,15 @@ class StaffAttendance(models.Model):
 
     def __str__(self):
         return f"{self.user.first_name} {self.user.last_name} - {self.timestamp}"
+
+
+class StaffScannerIdentity(models.Model):
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="scanner_identity",
+    )
+    machine_user_id = models.CharField(max_length=50, unique=True, db_index=True)
+
+    def __str__(self):
+        return f"{self.user} (scanner ID {self.machine_user_id})"

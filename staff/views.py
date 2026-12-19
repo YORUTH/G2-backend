@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from rest_framework.views import APIView
 from accounts.permissions import IsManager,IsTrainer
-from accounts.models import StaffAttendance, User
+from accounts.models import StaffAttendance, StaffScannerIdentity, User
 from .serializers import StaffSerializer
 from rest_framework import status
 from .models import TrainerDietplan
@@ -74,7 +74,7 @@ class StaffAttendanceView(generics.ListAPIView):
         return super().initialize_request(request, *args, **kwargs)
 
     def get_queryset(self):
-        queryset = StaffAttendance.objects.select_related("user").filter(
+        queryset = StaffAttendance.objects.select_related("user", "user__scanner_identity").filter(
             user__role__in=["receptionist", "trainer"]
         )
         date_param = self.request.query_params.get("date")
@@ -109,7 +109,7 @@ class StaffAttendanceView(generics.ListAPIView):
                 "id": attendance.id,
                 "staff_name": f"{attendance.user.first_name} {attendance.user.last_name}".strip(),
                 "role": attendance.user.role,
-                "machine_user_id": attendance.user.machine_user_id,
+                "machine_user_id": getattr(getattr(attendance.user, "scanner_identity", None), "machine_user_id", None),
                 "timestamp": attendance.timestamp,
             })
         return self.get_paginated_response(records)
@@ -125,9 +125,14 @@ class StaffAttendanceView(generics.ListAPIView):
         if not user_id or not timestamp_text:
             return Response({"valid": False, "message": "user_id and timestamp are required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        staff_user = User.objects.filter(machine_user_id=user_id, role__in=["receptionist", "trainer"], is_active=True).first()
-        if not staff_user:
+        identity = StaffScannerIdentity.objects.select_related("user").filter(
+            machine_user_id=user_id,
+            user__role__in=["receptionist", "trainer"],
+            user__is_active=True,
+        ).first()
+        if not identity:
             return Response({"valid": False, "message": f"No active Receptionist or Trainer found for scanner ID {user_id}."}, status=status.HTTP_404_NOT_FOUND)
+        staff_user = identity.user
 
         event_timestamp = parse_datetime(timestamp_text)
         if event_timestamp is None:

@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from accounts.models import User
+from accounts.models import StaffScannerIdentity, User
 from rest_framework import serializers
 from .models import TrainerDietplan
 from cloudinary.uploader import upload
@@ -32,10 +32,12 @@ class TrainerDietplanSerializer(serializers.ModelSerializer):
 
         return instance
 class StaffSerializer(serializers.ModelSerializer):
+    machine_user_id = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
     class Meta:
         model = User
         fields = ["id", "phone_number", "first_name", "last_name", "role", "machine_user_id", "password"]
-        extra_kwargs = {"password": {"write_only": True}, "machine_user_id": {"required": False, "allow_blank": True, "allow_null": True}}
+        extra_kwargs = {"password": {"write_only": True}}
 
     def validate_machine_user_id(self, value):
         if value in (None, ""):
@@ -52,6 +54,12 @@ class StaffSerializer(serializers.ModelSerializer):
         user.save()
         if not machine_user_id:
             machine_user_id = str(10000 + user.id)
-        user.machine_user_id = machine_user_id
-        user.save(update_fields=["machine_user_id"])
+        if machine_user_id:
+            StaffScannerIdentity.objects.create(user=user, machine_user_id=machine_user_id)
         return user
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        identity = getattr(instance, "scanner_identity", None)
+        data["machine_user_id"] = identity.machine_user_id if identity else None
+        return data
