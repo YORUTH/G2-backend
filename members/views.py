@@ -1252,11 +1252,22 @@ class AdmsEventReceiveView(APIView):
                 "message": "user_id and timestamp are required.",
             }, status=400)
 
-        staff_identity = StaffScannerIdentity.objects.select_related("user").filter(
-            machine_user_id=user_id,
-            user__role__in=["receptionist", "trainer"],
-            user__is_active=True,
-        ).first()
+        # Members are resolved first so their existing scanner flow continues
+        # to work even if production has not yet applied the staff-ID migration.
+        member = find_member_for_checkin(user_id)
+        staff_identity = None
+        if not member:
+            try:
+                staff_identity = StaffScannerIdentity.objects.select_related("user").filter(
+                    machine_user_id=user_id,
+                    user__role__in=["receptionist", "trainer"],
+                    user__is_active=True,
+                ).first()
+            except ProgrammingError:
+                return Response({
+                    "valid": False,
+                    "message": "Staff scanner table is not ready; apply pending database migrations.",
+                }, status=503)
         if staff_identity:
             try:
                 staff_timestamp = parse_datetime(timestamp_text)
@@ -1291,7 +1302,6 @@ class AdmsEventReceiveView(APIView):
                 "timestamp": attendance.timestamp,
             }, status=200 if duplicate else 201)
 
-        member = find_member_for_checkin(user_id)
         if not member:
             return Response({
                 "valid": False,
