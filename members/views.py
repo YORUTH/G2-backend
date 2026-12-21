@@ -21,7 +21,7 @@ from .serializers import RecentCheckInSerializer
 from datetime import timedelta, datetime
 from .filters import MemberProfileFilter
 from rest_framework.pagination import PageNumberPagination
-from .serializers import MemberImageAttachSerializer, enroll_on_zk_device
+from .serializers import MemberImageAttachSerializer, MemberReadSerializer, enroll_on_zk_device
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from accounts.models import StaffAttendance, StaffScannerIdentity
@@ -332,6 +332,7 @@ class FaceCheckInView(APIView):
             return Response({
                 "valid": False,
                 "member": member.user.first_name,
+                "member_profile": MemberReadSerializer(member).data,
                 "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}.",
             }, status=403)
 
@@ -1343,6 +1344,7 @@ class AdmsEventReceiveView(APIView):
             return Response({
                 "valid": False,
                 "member": member.user.first_name,
+                "member_profile": MemberReadSerializer(member).data,
                 "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}.",
             }, status=403)
 
