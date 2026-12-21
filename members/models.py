@@ -410,3 +410,18 @@ class PendingMemberHistory(models.Model):
             f"{self.first_name} {self.last_name} "
             f"({self.pending_type}) activated {self.activated_at:%Y-%m-%d %H:%M}"
         )
+
+
+class ADMSReceiverStatus(models.Model):
+    """Most recent status snapshot pushed from the gym's ADMS receiver."""
+
+    key = models.CharField(max_length=32, primary_key=True, default="default")
+    payload = models.JSONField(default=dict)
+    received_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "ADMS receiver status"
+        verbose_name_plural = "ADMS receiver status"
+
+    def __str__(self):
+        return f"ADMS receiver status ({self.received_at:%Y-%m-%d %H:%M:%S})"

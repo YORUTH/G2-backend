@@ -1,7 +1,7 @@
 from django.conf import settings
 from rest_framework import generics, permissions
 from rest_framework.permissions import AllowAny
-from .models import PACKAGE_DURATION, MemberProfile
+from .models import ADMSReceiverStatus, PACKAGE_DURATION, MemberProfile
 from .serializers import MemberCreateSerializer, TrainerUpdateSerializer, MemberReadSerializer, FaceEnrollmentMemberSerializer
 from accounts.permissions import IsManagerOrReceptionist, IsTrainer, IsMember, CanViewMemberDetail, CanViewMembersList, IsFaceEnroller
 from rest_framework.response import Response
@@ -480,32 +480,46 @@ class ScannerStatusProxyView(APIView):
 
 
 class AdmsScannerStatusProxyView(APIView):
-    """Proxy the standalone ADMS receiver's JSON status on port 8081."""
+    """Accept status snapshots from the gym receiver and serve them to the UI."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        device_key = request.headers.get("X-Device-Key", "")
+        expected_key = getattr(settings, "ZK_DEVICE_API_KEY", "") or "g2gym_zk_secret_2026"
+        if not device_key or device_key != expected_key:
+            return Response({"detail": "Invalid device key."}, status=403)
+
+        if not isinstance(request.data, dict):
+            return Response({"detail": "A JSON object is required."}, status=400)
+
+        ADMSReceiverStatus.objects.update_or_create(
+            key="default",
+            defaults={"payload": request.data},
+        )
+        return Response({"ok": True}, status=200)
 
     def get(self, request):
-        import urllib.request
-        import json
-
-        try:
-            receiver_url = getattr(settings, "ADMS_RECEIVER_URL", "http://localhost:8081")
-            req = urllib.request.Request(
-                f"{receiver_url.rstrip('/')}/api/status",
-                headers={"Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=2) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return Response(data, status=200)
-        except Exception as exc:
+        status_record = ADMSReceiverStatus.objects.filter(key="default").first()
+        if not status_record:
             return Response({
                 "ping_ok": False,
+                "device_connected": False,
                 "source": "adms_receiver",
-                "device_ip": "127.0.0.1",
-                "error": f"ADMS receiver offline or unreachable: {str(exc)}",
+                "error": "No status heartbeat received from the gym receiver yet.",
                 "logs": [],
                 "events": [],
             }, status=200)
+
+        data = dict(status_record.payload)
+        age_seconds = (timezone.now() - status_record.received_at).total_seconds()
+        if age_seconds > 30:
+            data["ping_ok"] = False
+            data["device_connected"] = False
+            data["error"] = "No recent heartbeat from the gym ADMS receiver."
+        data["status_received_at"] = status_record.received_at.isoformat()
+        return Response(data, status=200)
 
 
 class RecentCheckInsView(generics.ListAPIView):
