@@ -1241,6 +1241,7 @@ class AdmsEventReceiveView(APIView):
 
     authentication_classes = []
     permission_classes = [AllowAny]
+    staff_scanner_id_min = 10000
 
     def post(self, request):
         user_id = str(request.data.get("user_id", "")).strip()
@@ -1252,11 +1253,16 @@ class AdmsEventReceiveView(APIView):
                 "message": "user_id and timestamp are required.",
             }, status=400)
 
-        # Members are resolved first so their existing scanner flow continues
-        # to work even if production has not yet applied the staff-ID migration.
-        member = find_member_for_checkin(user_id)
+        # Scanner IDs at or above 10000 are reserved for staff. Member IDs
+        # continue through the existing member-only lookup below.
+        try:
+            is_staff_scanner_id = int(user_id) >= self.staff_scanner_id_min
+        except ValueError:
+            is_staff_scanner_id = False
+
+        member = None
         staff_identity = None
-        if not member:
+        if is_staff_scanner_id:
             try:
                 staff_identity = StaffScannerIdentity.objects.select_related("user").filter(
                     machine_user_id=user_id,
@@ -1268,6 +1274,8 @@ class AdmsEventReceiveView(APIView):
                     "valid": False,
                     "message": "Staff scanner table is not ready; apply pending database migrations.",
                 }, status=503)
+        else:
+            member = find_member_for_checkin(user_id)
         if staff_identity:
             try:
                 staff_timestamp = parse_datetime(timestamp_text)
@@ -1305,7 +1313,11 @@ class AdmsEventReceiveView(APIView):
         if not member:
             return Response({
                 "valid": False,
-                "message": f"No member found for Machine User ID {user_id}.",
+                "message": (
+                    f"No staff account found for scanner ID {user_id}."
+                    if is_staff_scanner_id
+                    else f"No member found for Machine User ID {user_id}."
+                ),
             }, status=404)
 
         now = timezone.now()

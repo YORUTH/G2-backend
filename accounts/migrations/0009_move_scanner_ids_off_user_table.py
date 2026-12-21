@@ -32,15 +32,15 @@ def copy_existing_scanner_ids(apps, schema_editor):
 def drop_old_user_scanner_column(apps, schema_editor):
     User = apps.get_model("accounts", "User")
     connection = schema_editor.connection
-    quote = connection.ops.quote_name
     with connection.cursor() as cursor:
         columns = {
             column.name
             for column in connection.introspection.get_table_description(cursor, User._meta.db_table)
         }
         if "machine_user_id" in columns:
-            cursor.execute(
-                f"ALTER TABLE {quote(User._meta.db_table)} DROP COLUMN machine_user_id"
+            schema_editor.remove_field(
+                User,
+                User._meta.get_field("machine_user_id"),
             )
 
 
