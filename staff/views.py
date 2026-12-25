@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from rest_framework.views import APIView
 from accounts.permissions import IsManager,IsTrainer
-from accounts.models import StaffAttendance, StaffScannerIdentity, User
+from accounts.models import StaffAttendance, User
 from .serializers import StaffSerializer
 from rest_framework import status
 from .models import TrainerDietplan
@@ -125,14 +125,20 @@ class StaffAttendanceView(generics.ListAPIView):
         if not user_id or not timestamp_text:
             return Response({"valid": False, "message": "user_id and timestamp are required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        identity = StaffScannerIdentity.objects.select_related("user").filter(
-            machine_user_id=user_id,
-            user__role__in=["receptionist", "trainer"],
-            user__is_active=True,
-        ).first()
-        if not identity:
-            return Response({"valid": False, "message": f"No active Receptionist or Trainer found for scanner ID {user_id}."}, status=status.HTTP_404_NOT_FOUND)
-        staff_user = identity.user
+        try:
+            staff_user_id = int(user_id)
+        except ValueError:
+            staff_user_id = None
+
+        staff_user = None
+        if staff_user_id is not None:
+            staff_user = User.objects.filter(
+                id=staff_user_id,
+                role__in=["receptionist", "trainer"],
+                is_active=True,
+            ).first()
+        if not staff_user:
+            return Response({"valid": False, "message": f"No active Receptionist or Trainer found for ID {user_id}."}, status=status.HTTP_404_NOT_FOUND)
 
         event_timestamp = parse_datetime(timestamp_text)
         if event_timestamp is None:

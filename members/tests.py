@@ -422,7 +422,7 @@ class TestRecentCheckIns(APITestCase):
 
 class TestAdmsExpiredMemberCheckIn(APITestCase):
     def test_expired_member_scan_is_recorded_and_marked_expired(self):
-        user = make_user(phone="+251911400099")
+        user = make_user(phone="+251911200099")
         profile = make_profile(
             user=user,
             start_date=timezone.now() - timedelta(days=60),
@@ -1049,3 +1049,71 @@ class TestRecentRegistrations(APITestCase):
     def test_week_range_param(self):
         resp = self.client.get(reverse("recent-registrations") + "?range=week")
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# 18. ADMS event receive
+# ---------------------------------------------------------------------------
+
+class TestAdmsEventReceive(APITestCase):
+    # ADMS events use AllowAny — no authentication required
+
+    def test_valid_member_event(self):
+        user = make_user(phone="+251911300003")
+        profile = make_profile(user=user)
+        response = self.client.post(
+            reverse("adms-event-receive"),
+            {"user_id": str(profile.id), "timestamp": timezone.now().isoformat()},
+            format="json",
+        )
+        self.assertIn(response.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertTrue(response.data["valid"])
+
+    def test_invalid_member_event(self):
+        response = self.client.post(
+            reverse("adms-event-receive"),
+            {"user_id": "invalid", "timestamp": timezone.now().isoformat()},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_expired_member_event(self):
+        user = make_user(phone="+251911300004")
+        profile = make_profile(
+            user=user,
+            start_date=timezone.now() - timedelta(days=60),
+            end_date=timezone.now() - timedelta(days=1),
+        )
+        response = self.client.post(
+            reverse("adms-event-receive"),
+            {"user_id": str(profile.id), "timestamp": timezone.now().isoformat()},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(response.data["valid"])
+        self.assertTrue(response.data["expired"])
+
+    def test_staff_event(self):
+        staff = make_user(phone="+251911300005", role="receptionist")
+        response = self.client.post(
+            reverse("adms-event-receive"),
+            {"user_id": str(staff.id), "timestamp": timezone.now().isoformat()},
+            format="json",
+        )
+        self.assertIn(response.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertTrue(response.data["valid"])
+
+
+class TestAdmsDirectIdLookup(APITestCase):
+    def test_member_is_found_by_member_profile_id(self):
+        profile = make_profile(user=make_user(phone="+251911400100"))
+        response = self.client.post(reverse("adms-event-receive"), {"user_id": str(profile.id), "timestamp": timezone.now().isoformat()}, format="json")
+        self.assertIn(response.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertTrue(response.data["valid"])
+
+    def test_staff_is_found_by_user_id(self):
+        staff = make_user(phone="+251911400101", role="receptionist", first_name="Direct", last_name="Staff")
+        response = self.client.post(reverse("adms-event-receive"), {"user_id": str(staff.id), "timestamp": timezone.now().isoformat()}, format="json")
+        self.assertIn(response.status_code, (status.HTTP_200_OK, status.HTTP_201_CREATED))
+        self.assertTrue(response.data["valid"])
+        self.assertEqual(response.data["staff_name"], "Direct Staff")
