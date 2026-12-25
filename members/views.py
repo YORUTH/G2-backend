@@ -1,6 +1,9 @@
+import json
+
 from django.conf import settings
 from rest_framework import generics, permissions
 from rest_framework.permissions import AllowAny
+from rest_framework.renderers import JSONRenderer
 from .models import ADMSReceiverStatus, PACKAGE_DURATION, MemberProfile
 from .serializers import MemberCreateSerializer, TrainerUpdateSerializer, MemberReadSerializer, FaceEnrollmentMemberSerializer
 from accounts.permissions import IsManagerOrReceptionist, IsTrainer, IsMember, CanViewMemberDetail, CanViewMembersList, IsFaceEnroller
@@ -508,18 +511,19 @@ class AdmsScannerStatusProxyView(APIView):
                 "ping_ok": False,
                 "device_connected": False,
                 "source": "adms_receiver",
-                "error": "No status heartbeat received from the gym receiver yet.",
+                "error": "No ADMS scan received yet.",
                 "logs": [],
                 "events": [],
             }, status=200)
 
-        data = dict(status_record.payload)
-        age_seconds = (timezone.now() - status_record.received_at).total_seconds()
-        if age_seconds > 30:
-            data["ping_ok"] = False
-            data["device_connected"] = False
-            data["error"] = "No recent heartbeat from the gym ADMS receiver."
+        data = dict(status_record.payload or {})
+        data["ping_ok"] = True
+        data["device_connected"] = True
+        data["source"] = "adms_receiver"
+        data["error"] = None
         data["status_received_at"] = status_record.received_at.isoformat()
+        data.setdefault("logs", [])
+        data.setdefault("events", [])
         return Response(data, status=200)
 
 
@@ -1251,12 +1255,80 @@ class ToggleFaceEnrollmentView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def find_member_by_scanner_id(user_id):
+    """Resolve an ADMS PIN against MemberProfile.machine_user_id only."""
+    ident = str(user_id).strip()
+    if not ident:
+        return None
+    return (
+        MemberProfile.objects.select_related("user")
+        .prefetch_related("locker_assignments__locker")
+        .filter(machine_user_id=ident)
+        .first()
+    )
+
+
+def parse_adms_timestamp(timestamp_text):
+    event_timestamp = parse_datetime(str(timestamp_text).strip())
+    if event_timestamp is None:
+        event_timestamp = timezone.make_aware(
+            datetime.strptime(str(timestamp_text).strip(), "%Y-%m-%d %H:%M:%S")
+        )
+    elif timezone.is_naive(event_timestamp):
+        event_timestamp = timezone.make_aware(event_timestamp)
+    return event_timestamp
+
+
+def publish_adms_live_scan(user_id, timestamp_text, response_body, api_status, http_status):
+    """Store the latest ADMS JSON result so the check-in UI can display it immediately."""
+    record, _ = ADMSReceiverStatus.objects.get_or_create(
+        key="default",
+        defaults={"payload": {}},
+    )
+    payload = dict(record.payload or {})
+    logs = list(payload.get("logs") or [])
+    try:
+        next_id = int(logs[0].get("id") or 0) + 1 if logs else 1
+    except (TypeError, ValueError, AttributeError):
+        next_id = len(logs) + 1
+    rendered = json.loads(JSONRenderer().render(response_body).decode("utf-8"))
+    logs.insert(0, {
+        "id": next_id,
+        "sn": "adms",
+        "pin": str(user_id),
+        "time": timestamp_text,
+        "type": "checkin",
+        "status": api_status,
+        "api_status": api_status,
+        "api_http_status": http_status,
+        "api_payload": {"user_id": str(user_id), "timestamp": timestamp_text},
+        "api_response": json.dumps(rendered),
+        "api_error": None if api_status == "sent" else rendered.get("message"),
+    })
+    payload.update({
+        "ping_ok": True,
+        "device_connected": True,
+        "source": "adms_receiver",
+        "error": None,
+        "last_device_seen": timezone.now().isoformat(),
+        "logs": logs[:40],
+        "events": payload.get("events") or [],
+    })
+    record.payload = payload
+    record.save(update_fields=["payload", "received_at"])
+    return rendered
+
+
 class AdmsEventReceiveView(APIView):
-    """Receive durable ID/timestamp events from the standalone ADMS receiver."""
+    """Accept {user_id, timestamp} from adms_receiver.py and resolve the ID table."""
 
     authentication_classes = []
     permission_classes = [AllowAny]
     staff_scanner_id_min = 10000
+
+    def _respond(self, user_id, timestamp_text, body, http_status, api_status="sent"):
+        publish_adms_live_scan(user_id, timestamp_text, body, api_status, http_status)
+        return Response(body, status=http_status)
 
     def post(self, request):
         user_id = str(request.data.get("user_id", "")).strip()
@@ -1268,15 +1340,19 @@ class AdmsEventReceiveView(APIView):
                 "message": "user_id and timestamp are required.",
             }, status=400)
 
-        # Scanner IDs at or above 10000 are reserved for staff. Member IDs
-        # continue through the existing member-only lookup below.
+        try:
+            event_timestamp = parse_adms_timestamp(timestamp_text)
+        except (TypeError, ValueError):
+            return Response({
+                "valid": False,
+                "message": "Invalid timestamp format.",
+            }, status=400)
+
         try:
             is_staff_scanner_id = int(user_id) >= self.staff_scanner_id_min
         except ValueError:
             is_staff_scanner_id = False
 
-        member = None
-        staff_identity = None
         if is_staff_scanner_id:
             try:
                 staff_identity = StaffScannerIdentity.objects.select_related("user").filter(
@@ -1289,21 +1365,13 @@ class AdmsEventReceiveView(APIView):
                     "valid": False,
                     "message": "Staff scanner table is not ready; apply pending database migrations.",
                 }, status=503)
-        else:
-            member = find_member_for_checkin(user_id)
-        if staff_identity:
-            try:
-                staff_timestamp = parse_datetime(timestamp_text)
-                if staff_timestamp is None:
-                    staff_timestamp = timezone.make_aware(
-                        datetime.strptime(timestamp_text, "%Y-%m-%d %H:%M:%S")
-                    )
-                elif timezone.is_naive(staff_timestamp):
-                    staff_timestamp = timezone.make_aware(staff_timestamp)
-            except (TypeError, ValueError):
-                return Response({"valid": False, "message": "Invalid timestamp format."}, status=400)
+            if not staff_identity:
+                return Response({
+                    "valid": False,
+                    "message": f"No staff account found for scanner ID {user_id}.",
+                }, status=404)
 
-            staff_day = timezone.localtime(staff_timestamp).date()
+            staff_day = timezone.localtime(event_timestamp).date()
             day_start = timezone.make_aware(datetime.combine(staff_day, datetime.min.time()))
             day_end = timezone.make_aware(datetime.combine(staff_day, datetime.max.time()))
             attendance = StaffAttendance.objects.filter(
@@ -1315,24 +1383,28 @@ class AdmsEventReceiveView(APIView):
             if not attendance:
                 attendance = StaffAttendance.objects.create(
                     user=staff_identity.user,
-                    timestamp=staff_timestamp,
+                    timestamp=event_timestamp,
                 )
-            return Response({
+            staff_name = f"{staff_identity.user.first_name} {staff_identity.user.last_name}".strip()
+            return self._respond(user_id, timestamp_text, {
                 "valid": True,
                 "duplicate": duplicate,
-                "staff": f"{staff_identity.user.first_name} {staff_identity.user.last_name}".strip(),
+                "staff": staff_name,
+                "staff_name": staff_name,
                 "role": staff_identity.user.role,
                 "timestamp": attendance.timestamp,
-            }, status=200 if duplicate else 201)
+                "message": (
+                    "Staff attendance already recorded today."
+                    if duplicate
+                    else "Staff attendance recorded."
+                ),
+            }, 200 if duplicate else 201)
 
+        member = find_member_by_scanner_id(user_id)
         if not member:
             return Response({
                 "valid": False,
-                "message": (
-                    f"No staff account found for scanner ID {user_id}."
-                    if is_staff_scanner_id
-                    else f"No member found for Machine User ID {user_id}."
-                ),
+                "message": f"No member found for Machine User ID {user_id}.",
             }, status=404)
 
         now = timezone.now()
@@ -1340,46 +1412,41 @@ class AdmsEventReceiveView(APIView):
             member.user.is_active = False
             member.user.save(update_fields=["is_active"])
 
+        member_profile = MemberReadSerializer(member).data
         if not member.user.is_active:
-            return Response({
+            return self._respond(user_id, timestamp_text, {
                 "valid": False,
                 "member": member.user.first_name,
-                "member_profile": MemberReadSerializer(member).data,
+                "member_profile": member_profile,
                 "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}.",
-            }, status=403)
+            }, 403, api_status="rejected")
 
-        try:
-            event_timestamp = parse_datetime(timestamp_text)
-            if event_timestamp is None:
-                event_timestamp = timezone.make_aware(datetime.strptime(timestamp_text, "%Y-%m-%d %H:%M:%S"))
-            elif timezone.is_naive(event_timestamp):
-                event_timestamp = timezone.make_aware(event_timestamp)
-        except (TypeError, ValueError):
-            return Response({
-                "valid": False,
-                "message": "Invalid timestamp format.",
-            }, status=400)
-
-        existing_checkin = CheckIn.objects.filter(
+        event_day = timezone.localtime(event_timestamp).date()
+        day_start = timezone.make_aware(datetime.combine(event_day, datetime.min.time()))
+        day_end = timezone.make_aware(datetime.combine(event_day, datetime.max.time()))
+        existing_checkin = CheckIn.objects.select_related("member", "member__user").filter(
             member=member,
-            timestamp__gte=timezone.make_aware(datetime.combine(event_timestamp.date(), datetime.min.time())),
-            timestamp__lte=timezone.make_aware(datetime.combine(event_timestamp.date(), datetime.max.time())),
+            timestamp__gte=day_start,
+            timestamp__lte=day_end,
         ).order_by("-timestamp").first()
 
         if existing_checkin:
-            return Response({
+            return self._respond(user_id, timestamp_text, {
                 "valid": True,
                 "duplicate": True,
                 "member": member.user.first_name,
+                "member_profile": member_profile,
+                "message": f"{member.user.first_name} {member.user.last_name} has already checked in today.",
                 "checkin": CheckInSerializer(existing_checkin).data,
-            }, status=200)
+            }, 200)
 
         checkin = CheckIn.objects.create(member=member, timestamp=event_timestamp)
-
-        return Response({
+        return self._respond(user_id, timestamp_text, {
             "valid": True,
             "duplicate": False,
             "member": member.user.first_name,
+            "member_profile": member_profile,
+            "message": "Check-in successful.",
             "checkin": CheckInSerializer(checkin).data,
-        }, status=201)
+        }, 201)
 

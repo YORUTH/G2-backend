@@ -151,4 +151,22 @@ class StaffAttendanceView(generics.ListAPIView):
         if not attendance:
             attendance = StaffAttendance.objects.create(user=staff_user, timestamp=event_timestamp)
 
-        return Response({"valid": True, "duplicate": duplicate, "attendance_id": attendance.id, "staff_name": f"{staff_user.first_name} {staff_user.last_name}".strip(), "role": staff_user.role, "timestamp": attendance.timestamp}, status=status.HTTP_200_OK if duplicate else status.HTTP_201_CREATED)
+        staff_name = f"{staff_user.first_name} {staff_user.last_name}".strip()
+        body = {
+            "valid": True,
+            "duplicate": duplicate,
+            "attendance_id": attendance.id,
+            "staff": staff_name,
+            "staff_name": staff_name,
+            "role": staff_user.role,
+            "timestamp": attendance.timestamp,
+            "message": (
+                "Staff attendance already recorded today."
+                if duplicate
+                else "Staff attendance recorded."
+            ),
+        }
+        http_status = status.HTTP_200_OK if duplicate else status.HTTP_201_CREATED
+        from members.views import publish_adms_live_scan
+        publish_adms_live_scan(user_id, timestamp_text, body, "sent", http_status)
+        return Response(body, status=http_status)
