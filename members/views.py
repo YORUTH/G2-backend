@@ -1256,14 +1256,14 @@ class ToggleFaceEnrollmentView(APIView):
 
 
 def find_member_by_scanner_id(user_id):
-    """Resolve an ADMS PIN against MemberProfile.machine_user_id only."""
+    """The scanner PIN is MemberProfile.id. Load that row and its related data."""
     ident = str(user_id).strip()
-    if not ident:
+    if not ident.isdigit() or int(ident) <= 0:
         return None
     return (
         MemberProfile.objects.select_related("user")
         .prefetch_related("locker_assignments__locker")
-        .filter(machine_user_id=ident)
+        .filter(id=int(ident))
         .first()
     )
 
@@ -1404,7 +1404,7 @@ class AdmsEventReceiveView(APIView):
         if not member:
             return Response({
                 "valid": False,
-                "message": f"No member found for Machine User ID {user_id}.",
+                "message": f"No member found for member id {user_id}.",
             }, status=404)
 
         now = timezone.now()
