@@ -420,6 +420,28 @@ class TestRecentCheckIns(APITestCase):
         self.assertIn("inactive_members", resp.data["results"])
 
 
+class TestAdmsExpiredMemberCheckIn(APITestCase):
+    def test_expired_member_scan_is_recorded_and_marked_expired(self):
+        user = make_user(phone="+251911400099")
+        profile = make_profile(
+            user=user,
+            start_date=timezone.now() - timedelta(days=60),
+            end_date=timezone.now() - timedelta(days=1),
+        )
+
+        response = self.client.post(
+            reverse("adms-event-receive"),
+            {"user_id": str(profile.id), "timestamp": timezone.now().isoformat()},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(response.data["valid"])
+        self.assertTrue(response.data["expired"])
+        self.assertEqual(CheckIn.objects.filter(member=profile).count(), 1)
+        self.assertIn("expired", response.data["message"].lower())
+
+
 # ---------------------------------------------------------------------------
 # 7. Attendance calendar
 # ---------------------------------------------------------------------------

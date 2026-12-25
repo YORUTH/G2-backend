@@ -224,6 +224,7 @@ class RecentCheckInSerializer(serializers.ModelSerializer):
     phone_number = serializers.CharField(source="member.user.phone_number", read_only=True)
     image_url = serializers.SerializerMethodField()
     left_days = serializers.SerializerMethodField()
+    expired = serializers.SerializerMethodField()
 
     class Meta:
         model = CheckIn
@@ -235,6 +236,7 @@ class RecentCheckInSerializer(serializers.ModelSerializer):
             "phone_number",
             "image_url",
             "left_days",
+            "expired",
             "timestamp",
         ]
 
@@ -248,6 +250,9 @@ class RecentCheckInSerializer(serializers.ModelSerializer):
             delta = obj.member.end_date.date() - timezone.now().date()
             return max(delta.days, 0)
         return 0
+
+    def get_expired(self, obj):
+        return bool(obj.member.end_date and obj.member.end_date < timezone.now())
 
 
 class MemberImageAttachSerializer(serializers.ModelSerializer):

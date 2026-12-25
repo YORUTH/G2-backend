@@ -206,11 +206,10 @@ class BarcodeCheckInView(APIView):
             member.user.save(update_fields=["is_active"])
 
         if not member.user.is_active:
-            expired_at = member.end_date.strftime("%Y-%m-%d %H:%M:%S")
             return Response({
                 "valid": False,
                 "member": member.user.first_name,
-                "message": "Membership expired on " + expired_at + ".",
+                "message": f"Membership expired on {member.end_date.strftime('%Y-%m-%d %H:%M:%S')}.",
             }, status=403)
 
         # Prevent duplicate daily check-in
@@ -1408,12 +1407,13 @@ class AdmsEventReceiveView(APIView):
             }, status=404)
 
         now = timezone.now()
-        if member.end_date < now and member.user.is_active:
+        is_expired = member.end_date < now
+        if is_expired and member.user.is_active:
             member.user.is_active = False
             member.user.save(update_fields=["is_active"])
 
         member_profile = MemberReadSerializer(member).data
-        if not member.user.is_active:
+        if not member.user.is_active and not is_expired:
             return self._respond(user_id, timestamp_text, {
                 "valid": False,
                 "member": member.user.first_name,
@@ -1434,9 +1434,15 @@ class AdmsEventReceiveView(APIView):
             return self._respond(user_id, timestamp_text, {
                 "valid": True,
                 "duplicate": True,
+                "expired": is_expired,
                 "member": member.user.first_name,
                 "member_profile": member_profile,
-                "message": f"{member.user.first_name} {member.user.last_name} has already checked in today.",
+                "message": (
+                    f"Membership expired. {member.user.first_name} {member.user.last_name} "
+                    "has already checked in today."
+                    if is_expired
+                    else f"{member.user.first_name} {member.user.last_name} has already checked in today."
+                ),
                 "checkin": CheckInSerializer(existing_checkin).data,
             }, 200)
 
@@ -1444,9 +1450,14 @@ class AdmsEventReceiveView(APIView):
         return self._respond(user_id, timestamp_text, {
             "valid": True,
             "duplicate": False,
+            "expired": is_expired,
             "member": member.user.first_name,
             "member_profile": member_profile,
-            "message": "Check-in successful.",
+            "message": (
+                "Membership expired. Check-in recorded."
+                if is_expired
+                else "Check-in successful."
+            ),
             "checkin": CheckInSerializer(checkin).data,
         }, 201)
 
