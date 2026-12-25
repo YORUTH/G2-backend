@@ -534,7 +534,7 @@ class RecentCheckInsView(generics.ListAPIView):
 
     def get_queryset(self):
         now = timezone.now()
-        queryset = CheckIn.objects.all()
+        queryset = CheckIn.objects.select_related("member", "member__user")
 
         date_param = self.request.query_params.get("date")
         month_param = self.request.query_params.get("month")

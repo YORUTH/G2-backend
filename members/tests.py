@@ -401,7 +401,14 @@ class TestRecentCheckIns(APITestCase):
     def test_default_range_is_24_hours(self):
         resp = self.client.get(reverse("recent-checkins"))
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(resp.data["results"]["checkins"]), 1)
+        checkins = resp.data["results"]["checkins"]
+        self.assertEqual(len(checkins), 1)
+        latest = checkins[0]
+        self.assertEqual(latest["first_name"], self.profile.user.first_name)
+        self.assertEqual(latest["last_name"], self.profile.user.last_name)
+        self.assertEqual(latest["phone_number"], self.profile.user.phone_number)
+        self.assertEqual(latest["image_url"], self.profile.image_url)
+        self.assertIn("left_days", latest)
 
     def test_month_range_returns_all(self):
         resp = self.client.get(reverse("recent-checkins") + "?range=month")

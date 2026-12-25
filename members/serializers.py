@@ -219,16 +219,35 @@ class CheckInSerializer(serializers.ModelSerializer):
 
 class RecentCheckInSerializer(serializers.ModelSerializer):
     member_name = serializers.CharField(source="member.user.first_name", read_only=True)
+    first_name = serializers.CharField(source="member.user.first_name", read_only=True)
+    last_name = serializers.CharField(source="member.user.last_name", read_only=True)
+    phone_number = serializers.CharField(source="member.user.phone_number", read_only=True)
     image_url = serializers.SerializerMethodField()
+    left_days = serializers.SerializerMethodField()
 
     class Meta:
         model = CheckIn
-        fields = ["id", "member_name", "image_url", "timestamp"]
+        fields = [
+            "id",
+            "member_name",
+            "first_name",
+            "last_name",
+            "phone_number",
+            "image_url",
+            "left_days",
+            "timestamp",
+        ]
 
     def get_image_url(self, obj):
         if hasattr(obj.member, "image_url") and obj.member.image_url:
             return obj.member.image_url
         return None
+
+    def get_left_days(self, obj):
+        if obj.member.end_date:
+            delta = obj.member.end_date.date() - timezone.now().date()
+            return max(delta.days, 0)
+        return 0
 
 
 class MemberImageAttachSerializer(serializers.ModelSerializer):
