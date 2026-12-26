@@ -3,6 +3,7 @@ from .views import (
     MemberCreateView,
     TrainerUpdateMemberView,
     ListMembersView,
+    MemberNameSearchView,
     MyProfileView,
     BarcodeCheckInView,
     FaceCheckInView,
@@ -35,6 +36,7 @@ urlpatterns = [
     # MEMBER MANAGEMENT
     path("create/", MemberCreateView.as_view(), name="member-create"),
     path("list/", ListMembersView.as_view(), name="members-list"),
+    path("name-search/", MemberNameSearchView.as_view(), name="member-name-search"),
     path("<int:pk>/trainer-update/", TrainerUpdateMemberView.as_view(), name="member-trainer-update"),
 
     # MEMBER PROFILE

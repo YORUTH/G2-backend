@@ -225,6 +225,7 @@ class RecentCheckInSerializer(serializers.ModelSerializer):
     image_url = serializers.SerializerMethodField()
     left_days = serializers.SerializerMethodField()
     expired = serializers.SerializerMethodField()
+    is_active = serializers.BooleanField(source="member.user.is_active", read_only=True)
 
     class Meta:
         model = CheckIn
@@ -237,6 +238,7 @@ class RecentCheckInSerializer(serializers.ModelSerializer):
             "image_url",
             "left_days",
             "expired",
+            "is_active",
             "timestamp",
         ]
 

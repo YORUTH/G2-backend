@@ -118,42 +118,53 @@ class ListMembersView(generics.ListAPIView):
         if term_date:
             return queryset.filter(start_date__date=term_date).order_by("-id")
 
-        term_id = int(term) if term.isdigit() else None
+        # If pure numeric search, filter by ID or phone
+        if term.isdigit():
+            return queryset.filter(Q(id=int(term[:18])) | Q(user__phone_number__icontains=term)).order_by("-id")
 
-        # If pure numeric search, filter by ID only
-        if term_id is not None:
-            return queryset.filter(id=term_id).order_by("-id")
+        return match_name(queryset, term, include_phone=True).order_by("-id")
 
-        if connection.vendor == "postgresql":
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'")
-                    has_trgm = cursor.fetchone() is not None
 
-                if has_trgm:
-                    from django.contrib.postgres.search import TrigramSimilarity
-                    queryset = queryset.annotate(
-                        similarity=Greatest(
-                            TrigramSimilarity("user__first_name", term),
-                            TrigramSimilarity("user__last_name", term),
-                            TrigramSimilarity("user__phone_number", term),
-                            TrigramSimilarity("barcode", term),
-                        )
-                    ).filter(similarity__gt=0.2)
-                    return queryset.order_by("-id")
-            except ProgrammingError:
-                pass
-            except Exception:
-                pass
+def match_name(queryset, term, include_phone=False):
+    """Every typed word must appear somewhere in the first or last name."""
+    words = term.split()[:4]
+    by_name = Q()
+    for word in words:
+        by_name &= Q(user__first_name__icontains=word) | Q(user__last_name__icontains=word)
+    if include_phone:
+        by_name |= Q(user__phone_number__icontains=term)
+    return queryset.filter(by_name)
 
-        queryset = queryset.filter(
-            Q(user__first_name__icontains=term)
-            | Q(user__last_name__icontains=term)
-            | Q(user__phone_number__icontains=term)
-            | Q(barcode__icontains=term)
+
+class MemberNameSearchView(APIView):
+    """Fast name lookup for the check-in desk: one query, only the fields shown."""
+
+    permission_classes = [IsManagerOrReceptionist]
+
+    def get(self, request):
+        term = request.query_params.get("q", "").strip()
+        if len(term) < 2:
+            return Response([])
+        rows = (
+            match_name(MemberProfile.objects.all(), term)
+            .order_by("user__first_name", "user__last_name", "id")
+            .values(
+                "id", "barcode", "image_url", "end_date",
+                "user__first_name", "user__last_name",
+                "user__phone_number", "user__is_active",
+            )[:10]
         )
-
-        return queryset.order_by("-id")
+        today = timezone.now().date()
+        return Response([{
+            "id": row["id"],
+            "barcode": row["barcode"],
+            "image_url": row["image_url"],
+            "first_name": row["user__first_name"],
+            "last_name": row["user__last_name"],
+            "phone_number": str(row["user__phone_number"] or ""),
+            "is_active": row["user__is_active"],
+            "left_days": max((row["end_date"].date() - today).days, 0),
+        } for row in rows])
 
 
 class MyProfileView(generics.RetrieveAPIView):
