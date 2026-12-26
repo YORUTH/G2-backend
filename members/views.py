@@ -4,12 +4,12 @@ from django.conf import settings
 from rest_framework import generics, permissions
 from rest_framework.permissions import AllowAny
 from rest_framework.renderers import JSONRenderer
-from .models import ADMSReceiverStatus, PACKAGE_DURATION, MemberProfile
+from .models import ADMSReceiverStatus, LockerAssignment, PACKAGE_DURATION, MemberProfile
 from .serializers import MemberCreateSerializer, TrainerUpdateSerializer, MemberReadSerializer, FaceEnrollmentMemberSerializer
 from accounts.permissions import IsManagerOrReceptionist, IsTrainer, IsMember, CanViewMemberDetail, CanViewMembersList, IsFaceEnroller
 from rest_framework.response import Response
 from rest_framework import status
-from django.db.models import F, ExpressionWrapper, fields, Q
+from django.db.models import Count, F, ExpressionWrapper, fields, Q
 from django.db.models.functions import Greatest
 from django.db import connection, ProgrammingError
 from django_filters.rest_framework import DjangoFilterBackend
@@ -521,7 +521,7 @@ class AdmsScannerStatusProxyView(APIView):
         data["source"] = "adms_receiver"
         data["error"] = None
         data["status_received_at"] = status_record.received_at.isoformat()
-        data.setdefault("logs", [])
+        data["logs"] = (data.get("logs") or [])[:ADMS_LOG_LIMIT]
         data.setdefault("events", [])
         return Response(data, status=200)
 
@@ -573,13 +573,15 @@ class RecentCheckInsView(generics.ListAPIView):
         queryset = self.get_queryset()
         page = self.paginate_queryset(queryset)
         serializer = self.get_serializer(page, many=True)
-        active_count = MemberProfile.objects.filter(user__is_active=True).count()
-        inactive_count = MemberProfile.objects.filter(user__is_active=False).count()
+        counts = MemberProfile.objects.aggregate(
+            active=Count("id", filter=Q(user__is_active=True)),
+            inactive=Count("id", filter=Q(user__is_active=False)),
+        )
 
         return self.get_paginated_response({
             "checkins": serializer.data,
-            "active_members": active_count,
-            "inactive_members": inactive_count,
+            "active_members": counts["active"],
+            "inactive_members": counts["inactive"],
         })
 
 
@@ -1254,6 +1256,9 @@ class ToggleFaceEnrollmentView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+ADMS_LOG_LIMIT = 10
+
+
 def find_member_by_scanner_id(user_id):
     """The scanner PIN is MemberProfile.id. Load that row and its related data."""
     ident = str(user_id).strip()
@@ -1261,7 +1266,6 @@ def find_member_by_scanner_id(user_id):
         return None
     return (
         MemberProfile.objects.select_related("user")
-        .prefetch_related("locker_assignments__locker")
         .filter(id=int(ident))
         .first()
     )
@@ -1276,6 +1280,30 @@ def parse_adms_timestamp(timestamp_text):
     elif timezone.is_naive(event_timestamp):
         event_timestamp = timezone.make_aware(event_timestamp)
     return event_timestamp
+
+
+def adms_member_profile(member, now):
+    """Only the fields the check-in screen shows, to keep the status payload small."""
+    locker_number = (
+        LockerAssignment.objects.filter(member=member, status="active", expires_at__gt=now)
+        .values_list("locker__locker_number", flat=True)
+        .first()
+    )
+    return {
+        "id": member.id,
+        "first_name": member.user.first_name,
+        "last_name": member.user.last_name,
+        "phone_number": str(member.user.phone_number or ""),
+        "gender": member.gender,
+        "package_type": member.package_type,
+        "barcode": member.barcode,
+        "image_url": member.image_url,
+        "is_active": member.user.is_active,
+        "left_days": max((member.end_date.date() - now.date()).days, 0),
+        "end_date": member.end_date,
+        "expired": member.end_date < now,
+        "locker_number": locker_number,
+    }
 
 
 def publish_adms_live_scan(user_id, timestamp_text, response_body, api_status, http_status):
@@ -1300,7 +1328,6 @@ def publish_adms_live_scan(user_id, timestamp_text, response_body, api_status, h
         "status": api_status,
         "api_status": api_status,
         "api_http_status": http_status,
-        "api_payload": {"user_id": str(user_id), "timestamp": timestamp_text},
         "api_response": json.dumps(rendered),
         "api_error": None if api_status == "sent" else rendered.get("message"),
     })
@@ -1310,7 +1337,7 @@ def publish_adms_live_scan(user_id, timestamp_text, response_body, api_status, h
         "source": "adms_receiver",
         "error": None,
         "last_device_seen": timezone.now().isoformat(),
-        "logs": logs[:40],
+        "logs": logs[:ADMS_LOG_LIMIT],
         "events": payload.get("events") or [],
     })
     record.payload = payload
@@ -1412,7 +1439,7 @@ class AdmsEventReceiveView(APIView):
             member.user.is_active = False
             member.user.save(update_fields=["is_active"])
 
-        member_profile = MemberReadSerializer(member).data
+        member_profile = adms_member_profile(member, now)
         if not member.user.is_active and not is_expired:
             return self._respond(user_id, timestamp_text, {
                 "valid": False,
@@ -1424,11 +1451,11 @@ class AdmsEventReceiveView(APIView):
         event_day = timezone.localtime(event_timestamp).date()
         day_start = timezone.make_aware(datetime.combine(event_day, datetime.min.time()))
         day_end = timezone.make_aware(datetime.combine(event_day, datetime.max.time()))
-        existing_checkin = CheckIn.objects.select_related("member", "member__user").filter(
+        existing_checkin = CheckIn.objects.filter(
             member=member,
             timestamp__gte=day_start,
             timestamp__lte=day_end,
-        ).order_by("-timestamp").first()
+        ).order_by("-timestamp").values("id", "timestamp").first()
 
         if existing_checkin:
             return self._respond(user_id, timestamp_text, {
@@ -1443,10 +1470,13 @@ class AdmsEventReceiveView(APIView):
                     if is_expired
                     else f"{member.user.first_name} {member.user.last_name} has already checked in today."
                 ),
-                "checkin": CheckInSerializer(existing_checkin).data,
+                "checkin": existing_checkin,
             }, 200)
 
-        checkin = CheckIn.objects.create(member=member, timestamp=event_timestamp)
+        # bulk_create skips CheckIn.save(), which would repeat the same-day query above.
+        checkin = CheckIn.objects.bulk_create(
+            [CheckIn(member=member, timestamp=event_timestamp)]
+        )[0]
         return self._respond(user_id, timestamp_text, {
             "valid": True,
             "duplicate": False,
@@ -1458,6 +1488,6 @@ class AdmsEventReceiveView(APIView):
                 if is_expired
                 else "Check-in successful."
             ),
-            "checkin": CheckInSerializer(checkin).data,
+            "checkin": {"id": checkin.id, "timestamp": checkin.timestamp},
         }, 201)
 
